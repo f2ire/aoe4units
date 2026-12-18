@@ -1,5 +1,6 @@
 import type { TechnologyPatch } from './types';
 import { deepMerge } from './types';
+import { innateHealthTiers } from './abilities';
 import type { Technology, TechnologyVariation, TechnologyEffect } from '../unified-technologies';
 
 // Replaces "religious" with "monk" in all effect select classes.
@@ -1655,19 +1656,13 @@ export const technologyPatches: TechnologyPatch<Technology, TechnologyVariation>
 
   {
     id: 'fanaticism',
-    reason: 'Variation effects have no select. Restricted to templar-brother and commanderie_unit. Bonus is conditional on HP % in-game — approximated as fixed ×1.1 here.',
+    reason: 'Keep the unit selector here. Combat weights the two damage tiers by hits below each HP threshold.',
+    update: { healthTiers: [{ below: 0.5, damageMultiplier: 1.1 }, { below: 0.25, damageMultiplier: 1.3 }] },
     excludedUnits: ["venetian-galley"],
-    after: (tech) => ({
-      ...tech,
-      variations: tech.variations.map(v => ({
-        ...v,
-        effects: (v.effects || []).map((e: any) => ({ // eslint-disable-line @typescript-eslint/no-explicit-any
-          ...e,
-          select: { id: ['templar-brother'], class: [['commanderie_unit']] }
-        }))
-      }))
-    }),
-    uiTooltip: "Approximation: ×1.1 applied permanently. In-game: ×1.1 below 50% HP, ×1.3 below 25% HP."
+    after: replaceTechEffects([
+      { property: 'meleeAttack', select: { id: ['templar-brother'], class: [['commanderie_unit']], excludeId: ['venetian-galley'] }, effect: 'change', value: 0, type: 'passive' },
+    ]),
+    uiTooltip: 'Estimated per matchup: +10% damage below 50% HP, +30% below 25% HP.',
   },
 
   {
@@ -2285,23 +2280,12 @@ export const technologyPatches: TechnologyPatch<Technology, TechnologyVariation>
 
   {
     id: 'golden-cuirass',
-    reason: 'Raw data has property "unknown" — not processed. Approximated as +5% HP: 20% resistance applies only to the last 20% HP (80% normal + 20%/0.8 = ×1.05 effective HP to kill).',
-    uiTooltip: 'Approximation of ≈ +5% HP (20% resistance below 20% HP)',
-    after: (tech) => ({
-      ...tech,
-      variations: tech.variations.map(v => ({
-        ...v,
-        effects: [
-          {
-            property: 'hitpoints',
-            select: { id: ['gilded-man-at-arms'] },
-            effect: 'multiply',
-            value: 1.05,
-            type: 'passive',
-          }
-        ]
-      }))
-    })
+    reason: 'Keep the unit selector here. Combat estimates resistance from HP left after the triggering hit.',
+    update: { healthTiers: [{ below: 0.2, damageTakenMultiplier: 0.8 }] },
+    uiTooltip: 'Estimated per matchup: 20% less damage taken below 20% HP.',
+    after: replaceTechEffects([
+      { property: 'hitpoints', select: { id: ['gilded-man-at-arms'] }, effect: 'change', value: 0, type: 'passive' },
+    ]),
   },
 
   {
@@ -2811,7 +2795,8 @@ export const technologyPatches: TechnologyPatch<Technology, TechnologyVariation>
 
   {
     id: 'hamrammr',
-    reason: 'Raw effects empty. Only meaningful with Berserkergang: the +50% healing is applied by a techAbilityInteraction (patches/abilities.ts). The 25% → 50% trigger threshold is not modelled (Berserkergang is a manual toggle). Synthetic healingRatePerSecond:0 makes the tech visible for the Berserker.',
+    reason: 'Replaces the innate Berserkergang threshold and healing rate.',
+    update: { healthTiers: [{ ...innateHealthTiers.berserker[0], below: 0.5, healingRatePerSecond: 5.25 }] },
     after: replaceTechEffects([
       { property: 'healingRatePerSecond', select: { id: ['berserker'] }, effect: 'change', value: 0, type: 'passive' },
     ]),

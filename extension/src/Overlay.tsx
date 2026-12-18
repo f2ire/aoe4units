@@ -478,8 +478,8 @@ function Overlay() {
 
         // Units needed to one-shot one opponent unit = ⌈opponent HP / per-unit first-hit damage⌉
         // (first hit includes the charge bonus; falls back to steady damage per hit).
-        const osDmg1 = result.attacker.firstHitDamage ?? result.attacker.effectiveDamagePerHit;
-        const osDmg2 = result.defender.firstHitDamage ?? result.defender.effectiveDamagePerHit;
+        const osDmg1 = result.attacker.oneShotDamage ?? result.attacker.firstHitDamage ?? result.attacker.effectiveDamagePerHit;
+        const osDmg2 = result.defender.oneShotDamage ?? result.defender.firstHitDamage ?? result.defender.effectiveDamagePerHit;
         const unitsToOS1 = osDmg1 > 0 && mod2.hitpoints ? Math.ceil(mod2.hitpoints / osDmg1) : undefined;
         const unitsToOS2 = osDmg2 > 0 && mod1.hitpoints ? Math.ceil(mod1.hitpoints / osDmg2) : undefined;
 

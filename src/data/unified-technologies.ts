@@ -51,6 +51,14 @@ export interface TechnologyVariation {
   effects?: TechnologyEffect[];
 }
 
+export interface HealthTier {
+  below: number;
+  damageMultiplier?: number;
+  damageTakenMultiplier?: number;
+  healingRatePerSecond?: number;
+  duration?: number;
+}
+
 export interface Technology {
   id: string;
   name: string;
@@ -64,7 +72,8 @@ export interface Technology {
   description: string;
   variations: TechnologyVariation[];
   effects?: TechnologyEffect[];
-  hasMongolUpgrade?: boolean; // Effects at the technology level (all-optimized_tec.json)
+  healthTiers?: HealthTier[];               //  Highest threshold first. Each lower tier replaces the previous one.
+  hasMongolUpgrade?: boolean;               // Effects at the technology level (all-optimized_tec.json)
   counterMax?: number;                      // if set, renders as a counter ability (0 = inactive, max = counterMax)
   counterStep?: number;                     // default per-stack increment (e.g. 0.05 for +5%)
   counterSteps?: number[];                  // per-stack increments array; effectiveValue = 1 + sum(counterSteps[0..count-1]). Overrides counterStep when present.
@@ -193,7 +202,7 @@ export const combatTechnologies = allTechnologies.filter(isCombatTechnology);
 
 // Check whether a technology affects a unit
 export function technologyAffectsUnit(
-  tech: TechnologyVariation,
+  tech: Pick<TechnologyVariation, 'effects'>,
   unitClasses: string[],
   unitId?: string
 ): boolean {

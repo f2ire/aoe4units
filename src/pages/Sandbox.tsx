@@ -2174,10 +2174,10 @@ const Sandbox = () => {
 
               // Units to one-shot (OS) a single opponent unit = ⌈opponent HP / per-unit first-hit
               // damage⌉ (first hit includes charge bonus; falls back to steady damage per hit).
-              const osDmgLeft = versusData.attacker.firstHitDamage ?? versusData.attacker.effectiveDamagePerHit;
+              const osDmgLeft = versusData.attacker.oneShotDamage ?? versusData.attacker.firstHitDamage ?? versusData.attacker.effectiveDamagePerHit;
               const osHpLeft = (modifiedVariation2 || modifiedUnit2)?.hitpoints ?? unit2?.hitpoints;
               const unitsToOSLeft = osDmgLeft && osDmgLeft > 0 && osHpLeft ? Math.ceil(osHpLeft / osDmgLeft) : undefined;
-              const osDmgRight = versusData.defender.firstHitDamage ?? versusData.defender.effectiveDamagePerHit;
+              const osDmgRight = versusData.defender.oneShotDamage ?? versusData.defender.firstHitDamage ?? versusData.defender.effectiveDamagePerHit;
               const osHpRight = (modifiedVariation1 || modifiedUnit1)?.hitpoints ?? unit1?.hitpoints;
               const unitsToOSRight = osDmgRight && osDmgRight > 0 && osHpRight ? Math.ceil(osHpRight / osDmgRight) : undefined;
 
