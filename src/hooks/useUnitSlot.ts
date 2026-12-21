@@ -70,21 +70,26 @@ function applyCounterFlatHp(
   return result;
 }
 
-// Flat HP (change) from these abilities is added to the base BEFORE the tech HP multipliers,
-// like applyCounterFlatHp. In game: Jeanne's Elite Rider 205 + 300 (Strength of Heaven)
-// × 1.35 (Royal Bloodlines) × 1.2 (Companion Equipment) = 818.1 — not 205 × 1.62 + 300 = 632.1.
-const PRE_MULTIPLIER_FLAT_HP_ABILITY_IDS = new Set(['ability-strength-of-heaven']);
+// Flat (change) effects from these abilities are added to the base BEFORE the tech multipliers,
+// like applyCounterFlatHp. Keyed by ability id → properties folded early.
+// In game: Jeanne's Elite Rider 205 + 300 (Strength of Heaven) × 1.35 (Royal Bloodlines)
+// × 1.2 (Companion Equipment) = 818.1 — not 205 × 1.62 + 300 = 632.1.
+// Elite Highland Archer (9 + 3 blacksmith + 1 Fear-Taic) × 1.2 (Incendiary) = 15.6 → 16 in game, not 12 × 1.2 + 1 = 15.4.
+const PRE_MULTIPLIER_FLAT_ABILITY_PROPS: Record<string, string[]> = {
+  'ability-strength-of-heaven': ['hitpoints'],
+  'ability-fear-taic': ['meleeAttack', 'rangedAttack'],
+};
 
-const isFlatHpEffect = (e: any) => e.property === 'hitpoints' && e.effect === 'change'; // eslint-disable-line @typescript-eslint/no-explicit-any
-
-// Splits ability variations into { pre: flat-HP effects to fold into the base, rest: everything else }.
-function splitPreMultiplierFlatHp<V extends { baseId?: string; effects?: any[] }>(variations: V[]): { pre: V[]; rest: V[] } { // eslint-disable-line @typescript-eslint/no-explicit-any
+// Splits ability variations into { pre: flat effects to fold into the base, rest: everything else }.
+function splitPreMultiplierFlat<V extends { baseId?: string; effects?: any[] }>(variations: V[]): { pre: V[]; rest: V[] } { // eslint-disable-line @typescript-eslint/no-explicit-any
   const pre: V[] = [];
   const rest: V[] = [];
   for (const v of variations) {
-    if (!PRE_MULTIPLIER_FLAT_HP_ABILITY_IDS.has(v.baseId)) { rest.push(v); continue; }
-    pre.push({ ...v, effects: (v.effects || []).filter(isFlatHpEffect) });
-    rest.push({ ...v, effects: (v.effects || []).filter(e => !isFlatHpEffect(e)) });
+    const props = PRE_MULTIPLIER_FLAT_ABILITY_PROPS[v.baseId ?? ''];
+    if (!props) { rest.push(v); continue; }
+    const isPre = (e: any) => e.effect === 'change' && props.includes(e.property); // eslint-disable-line @typescript-eslint/no-explicit-any
+    pre.push({ ...v, effects: (v.effects || []).filter(isPre) });
+    rest.push({ ...v, effects: (v.effects || []).filter(e => !isPre(e)) });
   }
   return { pre, rest };
 }
@@ -836,13 +841,13 @@ export function useUnitSlot(initialUnit?: AoE4Unit | null, initialCiv?: string) 
     // as a final multiplier rather than stacking additively with Ming Dynasty etc.
     const BASE_MODIFYING_ABILITY_IDS = new Set(['ability-astronomical-clocktower']);
     const baseAbilityVariations = abilityVariations.filter(v => BASE_MODIFYING_ABILITY_IDS.has(v.baseId));
-    const { pre: preFlatHpVariations, rest: regularAbilityVariations } = splitPreMultiplierFlatHp(
+    const { pre: preFlatVariations, rest: regularAbilityVariations } = splitPreMultiplierFlat(
       abilityVariations.filter(v => !BASE_MODIFYING_ABILITY_IDS.has(v.baseId)),
     );
 
     const baseWithCounterHp = applyCounterFlatHp(baseStats, effectiveClasses, abilities, activeAbilities, abilityCounters, selectedCiv, unit?.id);
-    const baseWithFlatHp = applyTechnologyEffects(baseWithCounterHp, effectiveClasses, preFlatHpVariations, unit?.id, selectedCiv);
-    const withTechs = applyTechnologyEffects(baseWithFlatHp, effectiveClasses, techVariations, unit?.id, selectedCiv);
+    const baseWithFlat = applyTechnologyEffects(baseWithCounterHp, effectiveClasses, preFlatVariations, unit?.id, selectedCiv);
+    const withTechs = applyTechnologyEffects(baseWithFlat, effectiveClasses, techVariations, unit?.id, selectedCiv);
     const withAbilities = applyTechnologyEffects(withTechs, effectiveClasses, regularAbilityVariations, unit?.id, selectedCiv);
     let result = applyTechnologyEffects(withAbilities, effectiveClasses, baseAbilityVariations, unit?.id, selectedCiv);
 
@@ -997,12 +1002,12 @@ export function useUnitSlot(initialUnit?: AoE4Unit | null, initialCiv?: string) 
       .map(v => ({ ...v, effects: (v.effects || []).filter((e: any) => !('duration' in e)) })); // eslint-disable-line @typescript-eslint/no-explicit-any
     const BASE_MODIFYING_ABILITY_IDS = new Set(['ability-astronomical-clocktower']);
     const baseAbilityVariations = abilityVariations.filter(v => BASE_MODIFYING_ABILITY_IDS.has(v.baseId));
-    const { pre: preFlatHpVariations, rest: regularAbilityVariations } = splitPreMultiplierFlatHp(
+    const { pre: preFlatVariations, rest: regularAbilityVariations } = splitPreMultiplierFlat(
       abilityVariations.filter(v => !BASE_MODIFYING_ABILITY_IDS.has(v.baseId)),
     );
     const baseWithCounterHp = applyCounterFlatHp(baseStats, effectiveClasses, abilities, activeAbilities, abilityCounters, selectedCiv, unit?.id);
-    const baseWithFlatHp = applyTechnologyEffects(baseWithCounterHp, effectiveClasses, preFlatHpVariations, unit?.id, selectedCiv);
-    const withTechs = applyTechnologyEffects(baseWithFlatHp, effectiveClasses, techVariations, unit?.id, selectedCiv);
+    const baseWithFlat = applyTechnologyEffects(baseWithCounterHp, effectiveClasses, preFlatVariations, unit?.id, selectedCiv);
+    const withTechs = applyTechnologyEffects(baseWithFlat, effectiveClasses, techVariations, unit?.id, selectedCiv);
     const withAbilities = applyTechnologyEffects(withTechs, effectiveClasses, regularAbilityVariations, unit?.id, selectedCiv);
     let result = applyTechnologyEffects(withAbilities, effectiveClasses, baseAbilityVariations, unit?.id, selectedCiv);
     for (const interaction of techAbilityInteractions) {

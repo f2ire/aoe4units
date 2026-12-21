@@ -1685,6 +1685,24 @@ export const abilityPatches: TechnologyPatch<Ability, AbilityVariation>[] = [
     }),
   },
 
+  {
+    id: 'ability-fear-taic',
+    reason: 'Fear-Taic +1 damage boosts base, bonus and torch damage (community report a713uf: Elite Highland Archer bonus 9 → 10). Raw only has the base +1 — add +1 to each existing bonus. Torch is not modelled anywhere in the app. Base +1 is folded before multipliers (PRE_MULTIPLIER_FLAT_ABILITY_PROPS in useUnitSlot). minAge 1 → 4 (report wqbr15): it comes from the Tacksman, an Imperial unit — AbilitySelector tab only, still applies at every age.',
+    after: (ability: Ability) => ({
+      ...ability,
+      minAge: 4,
+      variations: ability.variations.map((v: AbilityVariation) => ({
+        ...v,
+        effects: [
+          ...(v.effects || []),
+          { property: 'rangedAttack', select: { id: ['highland-archer'] }, effect: 'change', value: 1, type: 'bonus', target: { class: [['light', 'melee', 'infantry']] } },
+          { property: 'rangedAttack', select: { id: ['highland-archer'] }, effect: 'change', value: 1, type: 'bonus', target: { class: [['light', 'gunpowder']] } },
+          { property: 'meleeAttack', select: { id: ['cateran'] }, effect: 'change', value: 1, type: 'bonus', target: { class: [['worker']] } },
+        ],
+      })),
+    }),
+  },
+
 ];
 
 export const foreignEngineeringAbilityIds: Set<string> = new Set(
