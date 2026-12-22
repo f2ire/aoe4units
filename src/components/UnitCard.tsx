@@ -111,6 +111,7 @@ function bonusAppliesTo(modTarget: any, opponentClasses: string[]): boolean {
 interface ParsedFormula {
   base: number | null;
   bonus: number | null;
+  healthBonus: number;
   armor: number | null;
   effective: number | null;
   resistancePct: number | null;
@@ -146,7 +147,8 @@ function extractBracketSection(formula: string, marker: string): string | null {
 
 function parseFormula(formula: string): ParsedFormula {
   const result: ParsedFormula = {
-    base: null, bonus: null, armor: null, effective: null, resistancePct: null,
+    base: null, bonus: null, healthBonus: Number(formula.match(/Low HP\(([\d.]+)\)/)?.[1] ?? 0),
+    armor: null, effective: null, resistancePct: null,
     chargeWeapon: null, kiting: null, movement: null,
     dieBeforeContact: false, meleeContactTime: null,
   };
@@ -791,6 +793,12 @@ export const UnitCard = ({
                           <div className="flex justify-between">
                             <span className="text-muted-foreground">Resistance</span>
                             <span className="text-red-400">×(1−{round3(parsed.resistancePct)}%)</span>
+                          </div>
+                        )}
+                        {parsed.healthBonus > 0 && (
+                          <div className="flex justify-between">
+                            <span className="text-muted-foreground">Low HP (estimated)</span>
+                            <span className="text-green-400">+{round3(parsed.healthBonus)}</span>
                           </div>
                         )}
                         <div className="flex justify-between border-t border-border/50 pt-0.5 font-medium">

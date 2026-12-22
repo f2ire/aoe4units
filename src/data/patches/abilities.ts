@@ -1,6 +1,6 @@
 import { TechnologyPatch, deepMerge } from "./types";
 import { Ability, AbilityVariation } from "../unified-abilities";
-import type { UnitStats, TechnologyEffect } from "../unified-technologies";
+import type { UnitStats, TechnologyEffect, HealthTier } from "../unified-technologies";
 
 
 
@@ -47,14 +47,6 @@ export const techAbilityInteractions: TechAbilityInteraction[] = [
     requiredAbility: "ability-royal-knight-charge-damage",
     unitId: "jeanne-darc-knight",
     apply: (stats) => ({ ...stats, meleeAttack: stats.meleeAttack + 7 }),
-  },
-  {
-    // Hamrammr: Berserkergang heals +50% more (3.5 → 5.25 HP/s). Multiplicative so it scales only the
-    // rage regen — in modifiedStatsNoTimer the 10 s rage effect is stripped, 0 × 1.5 stays 0.
-    requiredTech: 'hamrammr',
-    requiredAbility: 'ability-berserkergang',
-    unitId: 'berserker',
-    apply: (stats) => ({ ...stats, healingRatePerSecond: (stats.healingRatePerSecond ?? 0) * 1.5 }),
   },
   {
     requiredTech: 'enlistment-incentives',
@@ -4043,17 +4035,10 @@ function createManualAbility(o: { id: string; name: string; civ: string; age: nu
   } as Ability;
 }
 
-// Game files (berserker_rage_vik): under 25% HP → weapon damage +40%, regen 3.5 HP/s for 10 s, 60 s cooldown.
-// The HP-threshold trigger is not modelled: toggling it = the Berserker fights its first 10 s enraged.
-const createBerserkergang = () => createManualAbility({
-  id: 'ability-berserkergang', name: 'Berserkergang', civ: 'vik', age: 1, pbgid: 999901,
-  icon: 'https://data.aoe4world.com/images/technologies/hamrammr-2.png',
-  description: 'When health is under 25% (50% with Hamrammr), weapon damage +40% and health regenerates 3.5/s for 10 seconds (60 s cooldown). Toggle = enraged during the first 10 s of the fight.',
-  effects: [
-    { property: 'meleeAttack', select: { id: ['berserker'] }, effect: 'multiply', value: 1.4, type: 'ability', duration: 10 },
-    { property: 'healingRatePerSecond', select: { id: ['berserker'] }, effect: 'change', value: 3.5, type: 'ability', duration: 10 },
-  ],
-});
+// Berserkergang is innate, not a selectable ability. Hamrammr replaces this tier.
+export const innateHealthTiers: Record<string, HealthTier[]> = {
+  berserker: [{ below: 0.25, damageMultiplier: 1.4, healingRatePerSecond: 3.5, duration: 10 }],
+};
 
 const createBondiShieldWall = () => createManualAbility({
   id: 'ability-bondi-shield-wall', name: 'Shield Wall (Bondi)', civ: 'vik', age: 1, pbgid: 999902,
@@ -4150,7 +4135,6 @@ export function applyAbilityPatches(abilities: Ability[]): Ability[] {
     createElephantFormations(),
     createGrasslandInfluence(),
     createGoldenAgeTier5Ab(),
-    createBerserkergang(),
     createBondiShieldWall(),
     createShieldMaidenNearBuildings(),
     createTowerOfSkyeForest(),

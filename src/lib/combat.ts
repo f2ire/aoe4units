@@ -1,12 +1,15 @@
 import { AoE4Unit, UnifiedVariation, UnifiedWeapon, UnifiedArmor, UnifiedResistance, getArmorValue, getResistanceValue } from "@/data/unified-units";
 import { allAbilities } from "@/data/unified-abilities";
-import { allTechnologies } from "@/data/unified-technologies";
+import { allTechnologies, technologyAffectsUnit } from "@/data/unified-technologies";
+import { innateHealthTiers } from "@/data/patches/abilities";
 
 // Unified type to accept unit or modified variation
 export interface CombatEntity {
   id: string;
   name: string;
   hitpoints: number;
+  maxHitpoints?: number; // Actual maximum, before adding estimated healing or damage prevention.
+  healthBonusPerHit?: number; // Hit-weighted damage after armor, for primary attacks only.
   weapons: UnifiedWeapon[];
   armor?: UnifiedArmor[];
   resistance?: UnifiedResistance[];
@@ -52,6 +55,7 @@ export interface VersusMetrics {
   timeToKillExact?: number | null; // unrounded — used for HP-remaining calculation to avoid discrete-hit rounding artifacts
   effectiveDamagePerHit: number | null;
   firstHitDamage?: number; // per-unit first-hit damage (includes charge bonus); omitted when equal to effectiveDamagePerHit
+  oneShotDamage?: number; // Opening damage without any future low-health bonus.
   bugAttackSpeed: boolean;
   cannotAttackUnits: boolean; // e.g. ram — attacks buildings only
   formula: string; // detailed description for tooltip
@@ -435,8 +439,9 @@ function computeEffectiveDamage(attacker: CombatEntity, defender: CombatEntity, 
   const strikeExtra = isStrikeCharge ? chargeBonus_applied : 0;
 
   // Max-HP bonus damage: bypasses armor and resistance (e.g. Kanabo Samurai +6% enemy max HP)
-  const hpBonus = (attacker.maxHpBonusFraction ?? 0) > 0 ? attacker.maxHpBonusFraction! * defender.hitpoints : 0;
-  const totalDamage = totalPrimary + daggerExtra + strikeExtra + hpBonus;
+  const hpBonus = (attacker.maxHpBonusFraction ?? 0) > 0 ? attacker.maxHpBonusFraction! * (defender.maxHitpoints ?? defender.hitpoints) : 0;
+  const healthBonus = !weaponOverride && weapon === attacker.weapons[0] ? attacker.healthBonusPerHit ?? 0 : 0;
+  const totalDamage = totalPrimary + daggerExtra + strikeExtra + hpBonus + healthBonus;
 
   return { value: totalDamage, base: effectiveBaseDamage * burstCount, bonus: (bonusDamage + chargeInPrimary) * burstCount + hpBonus, armorApplied: armorValue, weapon, debuffMultiplier: debuffMultiplier !== 1.0 ? debuffMultiplier : undefined, resistanceApplied };
 }
@@ -444,6 +449,11 @@ function computeEffectiveDamage(attacker: CombatEntity, defender: CombatEntity, 
 function round(value: number, decimals: number): number {
   const f = Math.pow(10, decimals);
   return Math.round(value * f) / f;
+}
+
+// A weighted hit can put an exact kill one floating-point step above an integer.
+function hitsNeeded(hp: number, damage: number) {
+  return Math.ceil(round(hp / damage, 10));
 }
 
 // ─── Seeded PRNG (Mulberry32) ────────────────────────────────────────────────
@@ -739,6 +749,18 @@ function applyKitingToMetrics(
     : { adjustedA: newMMelee, adjustedB: newMRanged };
 }
 
+function attackTiming(attacker: CombatEntity, defender: CombatEntity, weapon?: UnifiedWeapon) {
+  const charging = attacker.activeAbilities?.includes('charge-attack');
+  const chargeWeapon = charging ? getChargeWeapon(attacker) : undefined;
+  const rawSpeed = weapon?.speed || 0;
+  const asDebuffFactor = 1 + (defender.opponentAttackSpeedDebuff ?? 0);
+  const attackSpeed = rawSpeed * asDebuffFactor;
+  // Charging melee without a dedicated charge weapon pre-loads the first hit during the sprint.
+  const isChargingMelee = !chargeWeapon && charging && weapon?.type === 'melee';
+  const firstHitSpeed = (chargeWeapon?.speed || (isChargingMelee ? 0 : rawSpeed)) * asDebuffFactor;
+  return { chargeWeapon, rawSpeed, asDebuffFactor, attackSpeed, isChargingMelee, firstHitSpeed };
+}
+
 function computeMetrics(
   attacker: CombatEntity,
   defender: CombatEntity,
@@ -751,19 +773,12 @@ function computeMetrics(
   defenderNoTimer?: CombatEntity,
   timedDurationDefender?: number,
 ): VersusMetrics {
-  const chargeWeapon = getChargeWeapon(attacker);
-  const hasChargeWeapon = !!chargeWeapon && (attacker.activeAbilities?.includes('charge-attack') ?? false);
   const firstAttackData = computeEffectiveDamage(attacker, defender, chargeBonus, true);
   const normalAttackData = computeEffectiveDamage(attacker, defender, 0, false);
   const weapon = normalAttackData.weapon;
-  const rawSpeed = weapon?.speed || 0;
-  const asDebuffFactor = 1 + (defender.opponentAttackSpeedDebuff ?? 0);
-  const attackSpeed = rawSpeed * asDebuffFactor;
-  // Charging melee units without a dedicated charge weapon pre-load their windup during the sprint,
-  // so the first hit fires at contact (t=0). Mirror the same logic as computeDamageInTime.
-  const isChargingMelee = !hasChargeWeapon && (attacker.activeAbilities?.includes('charge-attack') ?? false) && weapon?.type === 'melee';
-  // First hit uses the charge weapon's own attack cycle (if present), or 0 for isChargingMelee
-  const firstHitSpeed = (hasChargeWeapon ? (chargeWeapon!.speed || rawSpeed) : isChargingMelee ? 0 : rawSpeed) * asDebuffFactor;
+  const healthText = attacker.healthBonusPerHit ? ` + Low HP(${round(attacker.healthBonusPerHit, 3)})` : '';
+  const { chargeWeapon, rawSpeed, asDebuffFactor, attackSpeed, isChargingMelee, firstHitSpeed } = attackTiming(attacker, defender, weapon);
+  const hasChargeWeapon = !!chargeWeapon;
   const bugAttackSpeed = rawSpeed <= 0;
   let dps: number | null = null;
   let hitsToKill: number | null = null;
@@ -790,7 +805,7 @@ function computeMetrics(
     }
     const effectiveNormalCycle = normalCycle + secNormalDPS * attackSpeed;
     if (effectiveNormalCycle > 0) {
-      const normalHTK = Math.ceil(totalDefHP / effectiveNormalCycle);
+      const normalHTK = hitsNeeded(totalDefHP, effectiveNormalCycle);
       hitsToKill = 1 + normalHTK;
       exactTimeToKill = firstHitSpeed + normalHTK * attackSpeed;
       timeToKill = round(exactTimeToKill, 1);
@@ -831,7 +846,7 @@ function computeMetrics(
       effectiveDamagePerHit: chargeBlockedNormal,
       firstHitDamage: 0,
       bugAttackSpeed: false, cannotAttackUnits: false,
-      formula: `Deflect + Effective = max(1, (Base(${normalAttackData.base}) + Bonus(${normalAttackData.bonus}) - Armor(${normalAttackData.armorApplied}))${debuffTxt}) = ${chargeBlockedNormal}; DPS = ${dps}`,
+      formula: `Deflect + Effective = max(1, (Base(${normalAttackData.base}) + Bonus(${normalAttackData.bonus}) - Armor(${normalAttackData.armorApplied}))${debuffTxt})${healthText} = ${chargeBlockedNormal}; DPS = ${dps}`,
     };
   }
 
@@ -847,7 +862,7 @@ function computeMetrics(
         exactTimeToKill = firstHitSpeed;
         timeToKill = round(exactTimeToKill, 1);
       } else {
-        const additionalHits = Math.ceil((totalDefenderHP - firstCycleDamage) / normalCycleDamage);
+        const additionalHits = hitsNeeded(totalDefenderHP - firstCycleDamage, normalCycleDamage);
         hitsToKill = 1 + additionalHits;
         exactTimeToKill = firstHitSpeed + additionalHits * attackSpeed;
         timeToKill = round(exactTimeToKill, 1);
@@ -858,7 +873,7 @@ function computeMetrics(
     } else {
       const unitDPS = round(normalAttackData.value / attackSpeed, 2);
       dps = round(unitDPS * attackerMultiplier, 2);
-      hitsToKill = Math.ceil(totalDefenderHP / (normalAttackData.value * attackerMultiplier));
+      hitsToKill = hitsNeeded(totalDefenderHP, normalAttackData.value * attackerMultiplier);
       // isChargingMelee units fire their first hit at t=0 (firstHitSpeed=0), so TTK = (N-1) × AS
       exactTimeToKill = isChargingMelee
         ? firstHitSpeed + (hitsToKill - 1) * attackSpeed
@@ -1151,8 +1166,8 @@ function computeMetrics(
     : '';
   const resistanceText = normalAttackData.resistanceApplied ? ` × (1 - ${normalAttackData.resistanceApplied}% resistance)` : '';
   const formula = attackerMultiplier > 1
-    ? `${attackerMultiplier} × [Effective = max(1, (Base(${normalAttackData.base}) + Bonus(${normalAttackData.bonus})${chargeText} - Armor(${normalAttackData.armorApplied}))${resistanceText}) = ${normalAttackData.value}] vs ${defenderMultiplier} defenders` + (weapon ? `; Total DPS = ${dps}` : "") + chargeWeaponText
-    : `Effective = max(1, (Base(${normalAttackData.base}) + Bonus(${normalAttackData.bonus})${chargeText} - Armor(${normalAttackData.armorApplied}))${resistanceText}${debuffText}) = ${normalAttackData.value}` + (weapon ? `; DPS = ${dps}` : "") + chargeWeaponText;
+    ? `${attackerMultiplier} × [Effective = max(1, (Base(${normalAttackData.base}) + Bonus(${normalAttackData.bonus})${chargeText} - Armor(${normalAttackData.armorApplied}))${resistanceText})${healthText} = ${normalAttackData.value}] vs ${defenderMultiplier} defenders` + (weapon ? `; Total DPS = ${dps}` : "") + chargeWeaponText
+    : `Effective = max(1, (Base(${normalAttackData.base}) + Bonus(${normalAttackData.bonus})${chargeText} - Armor(${normalAttackData.armorApplied}))${resistanceText}${debuffText})${healthText} = ${normalAttackData.value}` + (weapon ? `; DPS = ${dps}` : "") + chargeWeaponText;
 
   return {
     id: attacker.id,
@@ -1163,6 +1178,7 @@ function computeMetrics(
     timeToKill,
     timeToKillExact: exactTimeToKill,
     effectiveDamagePerHit: normalAttackData.value,
+    ...(attacker.healthBonusPerHit && !hasChargeWeapon ? { oneShotDamage: firstAttackData.value - attacker.healthBonusPerHit } : {}),
     ...(firstAttackData.value !== normalAttackData.value ? { firstHitDamage: firstAttackData.value } : {}),
     bugAttackSpeed,
     cannotAttackUnits: false,
@@ -1238,16 +1254,8 @@ function computeDamageInTime(
 ): number {
   const firstData = computeEffectiveDamage(attacker, defender, chargeBonus, true);
   const normalData = computeEffectiveDamage(attacker, defender, 0, false);
-  const rawSpeed = normalData.weapon?.speed ?? 0;
-  const asDebuffFactor = 1 + (defender.opponentAttackSpeedDebuff ?? 0);
-  const attackSpeed = rawSpeed * asDebuffFactor;
+  const { attackSpeed, firstHitSpeed } = attackTiming(attacker, defender, normalData.weapon);
   if (attackSpeed <= 0) return 0;
-  const chargeWeapon = getChargeWeapon(attacker);
-  const hasChargeWeapon = !!chargeWeapon && (attacker.activeAbilities?.includes('charge-attack') ?? false);
-  // Charging melee units without a dedicated charge weapon (e.g. spearman, horseman) pre-load
-  // their attack windup during the sprint, so the first hit fires at contact (t=0).
-  const isChargingMelee = !hasChargeWeapon && (attacker.activeAbilities?.includes('charge-attack') ?? false) && normalData.weapon?.type === 'melee';
-  const firstHitSpeed = (hasChargeWeapon ? (chargeWeapon!.speed || rawSpeed) : isChargingMelee ? 0 : rawSpeed) * asDebuffFactor;
   const attackerTravelTime = isArcher(attacker) ? ARCHER_TRAVEL_TIME : 0;
   const effectiveDuration = duration - attackerTravelTime;
   if (effectiveDuration < firstHitSpeed) return 0;
@@ -1293,6 +1301,89 @@ function computeDamageInTime(
   return total + (attacker.opponentHealingRateDebuff ?? 0) * duration;
 }
 
+const healthTechs = allTechnologies.filter(tech => tech.healthTiers);
+
+// Estimate one low-health window per matchup, before group multipliers. Neither side sees the other's estimate.
+function applyHealthBasedAbilities(A: CombatEntity, B: CombatEntity, chargeA: number, chargeB: number) {
+  function scale(unit: CombatEntity, enemy: CombatEntity, charge: number, enemyCharge: number): CombatEntity {
+    const tech = healthTechs.find(t => unit.activeTechs?.includes(t.id) && technologyAffectsUnit(t, unit.classes, unit.baseId));
+    const tiers = tech?.healthTiers ?? innateHealthTiers[unit.baseId];
+    if (!tiers?.length) return unit;
+
+    const weapon = unit.weapons[0];
+    const hp = unit.hitpoints * (unit.hpStartFraction ?? 1);
+    const incoming = computeEffectiveDamage(enemy, unit);
+    const { attackSpeed: enemyCycle, firstHitSpeed: firstIncoming } = attackTiming(enemy, unit, incoming.weapon);
+    const { attackSpeed: cycle, firstHitSpeed: firstSwing, chargeWeapon } = attackTiming(unit, enemy, weapon);
+    if (incoming.value <= 0 || enemyCycle <= 0 || cycle <= 0) return unit;
+
+    const firstDamage = unit.firstHitBlocked ? 0 : computeEffectiveDamage(enemy, unit, enemyCharge, true).value;
+    const hitsThrough = (time: number) => Math.max(0, 1 + Math.floor((time - firstSwing) / cycle));
+
+    // The crossing hit uses the previous stats. Keep its overshoot, including lethal hits.
+    function crossing(below: number) {
+      const threshold = unit.hitpoints * below;
+      if (hp < threshold) return { time: 0, remaining: hp, hits: 0 };
+      const extra = Math.max(0, Math.floor((hp - firstDamage - threshold) / incoming.value) + 1);
+      const time = firstIncoming + extra * enemyCycle;
+      return { time, remaining: hp - firstDamage - extra * incoming.value, hits: hitsThrough(time) };
+    }
+    const first = tiers[0];
+    const { time: start, remaining, hits: before } = crossing(first.below);
+    if (remaining <= 0) return unit;
+
+    const normal = computeEffectiveDamage(unit, enemy).value;
+    const skipFirst = enemy.firstHitBlocked || chargeWeapon ? 1 : 0;
+    let hits = Math.max(before, skipFirst);
+    let enemyHp = enemy.hitpoints * (enemy.hpStartFraction ?? 1);
+    if (hits) {
+      const opening = enemy.firstHitBlocked ? 0 : computeEffectiveDamage(unit, enemy, charge, true).value;
+      enemyHp -= opening + (hits - 1) * normal;
+    }
+    if (enemyHp <= 0) return unit;
+
+    const taken = first.damageTakenMultiplier ?? 1;
+    const regen = first.healingRatePerSecond ?? 0;
+    const duration = first.duration ?? 0;
+    const damage = incoming.value * taken;
+    const net = damage - regen * enemyCycle;
+    const hitsToDie = Math.min(net > 0 ? hitsNeeded(remaining, net) : Infinity,
+      hitsNeeded(remaining + regen * duration, damage));
+    const death = start + hitsToDie * enemyCycle;
+    const total = hitsThrough(death);
+
+    // Weight by swings landed in each non-stacking tier, not by elapsed time.
+    let bonus = 0;
+    for (const [i, tier] of tiers.entries()) {
+      if (!tier.damageMultiplier || hits >= total || enemyHp <= 0) break;
+      const next = tiers[i + 1];
+      const limit = next ? crossing(next.below).hits : total;
+      const expiry = tier.duration ? Math.ceil((start + tier.duration - firstSwing) / cycle) : total;
+      const boosted = { ...weapon, damage: weapon.damage * tier.damageMultiplier };
+      const hit = computeEffectiveDamage(unit, enemy, 0, false, boosted).value;
+      const count = Math.max(0, Math.min(total, limit, expiry, hits + hitsNeeded(enemyHp, hit)) - hits);
+      hits += count;
+      bonus += count * (hit - normal);
+      enemyHp -= count * hit;
+      // Don't let overkill from the last boosted swing fund an earlier kill.
+      if (count && enemyHp < 0) bonus -= Math.min(hit - normal, -enemyHp);
+    }
+    if (enemyHp > 0) hits += hitsNeeded(enemyHp, normal);
+    const swings = Math.max(1, Math.min(hits, total) - skipFirst);
+    const end = Math.min(death, firstSwing + (hits - 1) * cycle);
+    const resisted = Math.min(remaining / taken - remaining, Math.floor((end - start) / enemyCycle) * incoming.value * (1 - taken));
+    const extraHp = resisted + regen * Math.min(duration, end - start);
+    if (!bonus && !extraHp) return unit;
+    const hitpoints = unit.hitpoints + extraHp;
+    return {
+      ...unit, maxHitpoints: unit.hitpoints, hitpoints, hpStartFraction: (hp + extraHp) / hitpoints,
+      healthBonusPerHit: bonus / swings,
+    };
+  }
+
+  return [scale(A, B, chargeA, chargeB), scale(B, A, chargeB, chargeA)] as const;
+}
+
 export function computeVersus(
   a: AoE4Unit | UnifiedVariation,
   b: AoE4Unit | UnifiedVariation,
@@ -1317,6 +1408,7 @@ export function computeVersus(
   const isMeleeB_approach = getMaxRange(B) < 1;
   let approachShotsForRanged = 0;
   let approachDamageForRanged = 0;
+  let lethalApproach = false;
   const approachTimelineForRanged: { t: number; weapon: string; dmg: number }[] = [];
   if (isMeleeA_approach !== isMeleeB_approach && startDistance > 0) {
     const meleeEnt = isMeleeA_approach ? A : B;
@@ -1338,6 +1430,7 @@ export function computeVersus(
     if (shots > 0 && approachDmgPerShot > 0) {
       const approachDmg = shots * approachDmgPerShot;
       const currentHp = meleeEnt.hitpoints * (meleeEnt.hpStartFraction ?? 1);
+      lethalApproach = approachDmg >= currentHp;
       const newFraction = Math.max(1 / meleeEnt.hitpoints, (currentHp - approachDmg) / meleeEnt.hitpoints);
       if (isMeleeA_approach) A = { ...A, hpStartFraction: newFraction };
       else B = { ...B, hpStartFraction: newFraction };
@@ -1352,6 +1445,7 @@ export function computeVersus(
     }
   }
 
+  if (!lethalApproach) [A, B] = applyHealthBasedAbilities(A, B, chargeBonusA, chargeBonusB);
   let metricsA = computeMetrics(A, B, chargeBonusA, 1, 1, true, AnoTimer, timedDurationA, BnoTimer, timedDurationB);
   let metricsB = computeMetrics(B, A, chargeBonusB, 1, 1, true, BnoTimer, timedDurationB, AnoTimer, timedDurationA);
 
@@ -1394,13 +1488,13 @@ export function computeVersus(
     const healingA = (metricsA.hitsToKill ?? 0) * (A.healingRate ?? 0)
       + tA * Math.max(0, A.healingRatePerSecond ?? 0);
     const startHpA = A.hitpoints * (A.hpStartFraction ?? 1);
-    winnerHpRemaining = Math.min(A.hitpoints, Math.max(0, startHpA - computeDamageInTime(B, A, chargeBonusB, tA, BnoTimer, timedDurationB) + healingA));
+    winnerHpRemaining = Math.min(a.hitpoints, Math.max(0, startHpA - computeDamageInTime(B, A, chargeBonusB, tA, BnoTimer, timedDurationB) + healingA));
   } else if (winner === "defender" && metricsB.timeToKill !== null) {
     const tB = metricsB.timeToKillExact ?? metricsB.timeToKill;
     const healingB = (metricsB.hitsToKill ?? 0) * (B.healingRate ?? 0)
       + tB * Math.max(0, B.healingRatePerSecond ?? 0);
     const startHpB = B.hitpoints * (B.hpStartFraction ?? 1);
-    winnerHpRemaining = Math.min(B.hitpoints, Math.max(0, startHpB - computeDamageInTime(A, B, chargeBonusA, tB, AnoTimer, timedDurationA) + healingB));
+    winnerHpRemaining = Math.min(b.hitpoints, Math.max(0, startHpB - computeDamageInTime(A, B, chargeBonusA, tB, AnoTimer, timedDurationA) + healingB));
   }
 
   return {
@@ -1429,6 +1523,8 @@ export const aggregatedDPSModel: MultiUnitModel = {
 
       hpRemainingB = Math.max(0, totalHP_B - (metricsA.dps ?? 0) * combatDuration);
       unitsRemainingB = Math.floor(hpRemainingB / B.hitpoints);
+      if (A.maxHitpoints) hpRemainingA *= A.maxHitpoints / A.hitpoints;
+      if (B.maxHitpoints) hpRemainingB *= B.maxHitpoints / B.hitpoints;
     }
 
     let winner: "draw" | "attacker" | "defender" = "draw";
@@ -1472,8 +1568,7 @@ export function computeVersusAtEqualCost(
   model: MultiUnitModel = aggregatedDPSModel,
   customMults?: { multA: number; multB: number },
 ): VersusResult & { multipliers: { multA: number; multB: number; totalCostA: number; totalCostB: number } } {
-  const A = toCombatEntity(a, activeAbilitiesA);
-  const B = toCombatEntity(b, activeAbilitiesB);
+  const [A, B] = applyHealthBasedAbilities(toCombatEntity(a, activeAbilitiesA), toCombatEntity(b, activeAbilitiesB), chargeBonusA, chargeBonusB);
 
   const costA = totalCost(A);
   const costB = totalCost(B);
@@ -1634,7 +1729,7 @@ function approachDamagePerShot(
 ): number {
   const regen = selfRegenPerSec(melee, melee.weapons[0]?.speed ?? 0);
   const net = timeBasedDps(ranged, melee) - regen / Math.max(1, rangedPerCycle);
-  return hitDmg + net * asRanged;
+  return hitDmg - (ranged.healthBonusPerHit ?? 0) + net * asRanged;
 }
 
 // Per-cycle damage one unit of each side deals, with attacker-owned time-based DPS folded in.
@@ -1971,7 +2066,7 @@ function resolveBatchEngine(
     const finalB = [...pendingB, ...active.flatMap(b => b.hpB)].filter(h => h > 0);
     results.push(buildBatchResult(
       finalA.length, finalB.length,
-      finalA.reduce((s, h) => s + h, 0), finalB.reduce((s, h) => s + h, 0),
+      survivingHp(A, finalA), survivingHp(B, finalB),
       multA, multB, totalCostA, totalCostB,
     ));
     if (timeElapsed > 0) durations.push(timeElapsed);
@@ -2153,6 +2248,10 @@ function advanceBatchFF(
   return { hpA: newHpA, hpB: newHpB };
 }
 
+function survivingHp(unit: CombatEntity, hp: number[]) {
+  return hp.reduce((sum, h) => sum + Math.max(0, Math.min(h, unit.maxHitpoints ?? Infinity)), 0);
+}
+
 function buildBatchResult(
   remA: number, remB: number,
   totalHpA: number, totalHpB: number,
@@ -2265,7 +2364,7 @@ export const focusFireBatchesMCModel: MultiUnitModel = {
       }
       const det = buildBatchResult(
         hpA.length, hpB.length,
-        hpA.reduce((s, h) => s + h, 0), hpB.reduce((s, h) => s + h, 0),
+        survivingHp(A, hpA), survivingHp(B, hpB),
         multA, multB, totalCostA, totalCostB,
       );
       const single = [det];
@@ -2398,8 +2497,7 @@ export const focusFireBatchesMCAsymmetricModel: MultiUnitModel = {
 
       results.push(buildBatchResult(
         finalA.length, finalB.length,
-        finalA.reduce((s, h) => s + h, 0),
-        finalB.reduce((s, h) => s + h, 0),
+        survivingHp(A, finalA), survivingHp(B, finalB),
         multA, multB, totalCostA, totalCostB,
       ));
       if (timeElapsed > 0) durations.push(timeElapsed);
@@ -2469,8 +2567,8 @@ export const focusFireAsymmetricModel: MultiUnitModel = {
     );
     const rC = hpConc.filter(h => h > 0).length;
     const rD = hpDist.filter(h => h > 0).length;
-    const tC = hpConc.reduce((s, h) => s + Math.max(0, h), 0);
-    const tD = hpDist.reduce((s, h) => s + Math.max(0, h), 0);
+    const tC = survivingHp(concIsA ? A : B, hpConc);
+    const tD = survivingHp(concIsA ? B : A, hpDist);
     return buildBatchResult(
       concIsA ? rC : rD, concIsA ? rD : rC,
       concIsA ? tC : tD, concIsA ? tD : tC,
@@ -2602,8 +2700,8 @@ export function computeVersusKitingFocusFire(
   chargeBonusB: number = 0,
   startDistance: number = START_DISTANCE,
 ): VersusResult {
-  const A = toCombatEntity(a, activeAbilitiesA);
-  const B = toCombatEntity(b, activeAbilitiesB);
+  let A = toCombatEntity(a, activeAbilitiesA);
+  let B = toCombatEntity(b, activeAbilitiesB);
 
   const isMeleeA = getMaxRange(A) < 1;
   const isMeleeB = getMaxRange(B) < 1;
@@ -2613,6 +2711,7 @@ export function computeVersusKitingFocusFire(
 
   // Symmetric or no distance: no approach phase
   if (isMeleeA === isMeleeB || startDistance <= 0) {
+    [A, B] = applyHealthBasedAbilities(A, B, chargeBonusA, chargeBonusB);
     const metricsA = computeMetrics(A, B, chargeBonusA, 1, 1, true);
     const metricsB = computeMetrics(B, A, chargeBonusB, 1, 1, true);
     const model = isMeleeA === isMeleeB ? focusFireModel : focusFireAsymmetricModel;
@@ -2684,8 +2783,8 @@ export function computeVersusKitingFocusFire(
     effectiveShots = preContactShots;
   }
 
-  const contactA = meleeIsA ? contactMeleeEnt : rangedEnt;
-  const contactB = meleeIsA ? rangedEnt : contactMeleeEnt;
+  const [contactA, contactB] = applyHealthBasedAbilities(
+    meleeIsA ? contactMeleeEnt : rangedEnt, meleeIsA ? rangedEnt : contactMeleeEnt, chargeBonusA, chargeBonusB);
   let metricsA = computeMetrics(contactA, contactB, chargeBonusA, 1, 1, true);
   let metricsB = computeMetrics(contactB, contactA, chargeBonusB, 1, 1, true);
   if (effectiveShots > 0) {
@@ -2716,8 +2815,7 @@ export function computeVersusAtEqualCostKitingFocusFire(
   startDistance: number = START_DISTANCE,
   customMults?: { multA: number; multB: number },
 ): VersusResult & { multipliers: { multA: number; multB: number; totalCostA: number; totalCostB: number } } {
-  const A = toCombatEntity(a, activeAbilitiesA);
-  const B = toCombatEntity(b, activeAbilitiesB);
+  const [A, B] = applyHealthBasedAbilities(toCombatEntity(a, activeAbilitiesA), toCombatEntity(b, activeAbilitiesB), chargeBonusA, chargeBonusB);
 
   const costA = totalCost(A);
   const costB = totalCost(B);
@@ -2824,8 +2922,8 @@ export function computeVersusAtEqualCostKitingFocusFire(
 
   const rC = hpConc.filter(h => h > 0).length;
   const rD = hpDist.filter(h => h > 0).length;
-  const tC = hpConc.reduce((s, h) => s + Math.max(0, h), 0);
-  const tD = hpDist.reduce((s, h) => s + Math.max(0, h), 0);
+  const tC = survivingHp(rangedEnt, hpConc);
+  const tD = survivingHp(meleeEnt, hpDist);
   const rA = concIsA ? rC : rD;
   const rB = concIsA ? rD : rC;
   const tA = concIsA ? tC : tD;
@@ -2849,8 +2947,8 @@ export function computeVersusKitingBatchesMC(
   chargeBonusB: number = 0,
   startDistance: number = START_DISTANCE,
 ): VersusResult {
-  const A = toCombatEntity(a, activeAbilitiesA);
-  const B = toCombatEntity(b, activeAbilitiesB);
+  let A = toCombatEntity(a, activeAbilitiesA);
+  let B = toCombatEntity(b, activeAbilitiesB);
 
   const isMeleeA = getMaxRange(A) < 1;
   const isMeleeB = getMaxRange(B) < 1;
@@ -2859,6 +2957,7 @@ export function computeVersusKitingBatchesMC(
   const mults = { multA: 1, multB: 1, totalCostA: costA, totalCostB: costB };
 
   if (isMeleeA === isMeleeB || startDistance <= 0) {
+    [A, B] = applyHealthBasedAbilities(A, B, chargeBonusA, chargeBonusB);
     const metricsA = computeMetrics(A, B, chargeBonusA, 1, 1, true);
     const metricsB = computeMetrics(B, A, chargeBonusB, 1, 1, true);
     const model = isMeleeA === isMeleeB ? focusFireModel : focusFireAsymmetricModel;
@@ -2930,8 +3029,8 @@ export function computeVersusKitingBatchesMC(
     effectiveShots = preContactShots;
   }
 
-  const contactA = meleeIsA ? contactMeleeEnt : rangedEnt;
-  const contactB = meleeIsA ? rangedEnt : contactMeleeEnt;
+  const [contactA, contactB] = applyHealthBasedAbilities(
+    meleeIsA ? contactMeleeEnt : rangedEnt, meleeIsA ? rangedEnt : contactMeleeEnt, chargeBonusA, chargeBonusB);
   let metricsA = computeMetrics(contactA, contactB, chargeBonusA, 1, 1, true);
   let metricsB = computeMetrics(contactB, contactA, chargeBonusB, 1, 1, true);
   if (effectiveShots > 0) {
@@ -2960,8 +3059,7 @@ export function computeVersusAtEqualCostKitingBatchesMC(
   startDistance: number = START_DISTANCE,
   customMults?: { multA: number; multB: number },
 ): VersusResult & { multipliers: { multA: number; multB: number; totalCostA: number; totalCostB: number } } {
-  const A = toCombatEntity(a, activeAbilitiesA);
-  const B = toCombatEntity(b, activeAbilitiesB);
+  const [A, B] = applyHealthBasedAbilities(toCombatEntity(a, activeAbilitiesA), toCombatEntity(b, activeAbilitiesB), chargeBonusA, chargeBonusB);
 
   const costA = totalCost(A);
   const costB = totalCost(B);
@@ -3125,7 +3223,7 @@ export function computeVersusAtEqualCostKitingBatchesMC(
     const finalB = [...pendingB, ...active.flatMap(b => b.hpB)].filter(h => h > 0);
     results.push(buildBatchResult(
       finalA.length, finalB.length,
-      finalA.reduce((s, h) => s + h, 0), finalB.reduce((s, h) => s + h, 0),
+      survivingHp(A, finalA), survivingHp(B, finalB),
       adjMultA, adjMultB, adjMultA * costA, adjMultB * costB,
     ));
     if (timeElapsed > 0) durations.push(timeElapsed);
